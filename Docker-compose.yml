@@ -1,0 +1,135 @@
+# ============================================================
+# AIRFLOW COMMON CONFIGURATION (niveau racine, pas sous services)
+# ============================================================
+x-airflow-common: &airflow-common
+  image: nyc-taxi-airflow:3.1.8
+  build:
+    context: ./ingestion/airflow
+    dockerfile: Dockerfile
+
+  environment: &airflow-common-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres/airflow
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-api-server:8080/execution/
+    AIRFLOW__API__SECRET_KEY: ${AIRFLOW_SECRET_KEY:-change_me_secret_key}
+    AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET:-change_me_jwt_secret_at_least_32_chars_long}
+    AIRFLOW__CORE__AUTH_MANAGER: airflow.api_fastapi.auth.managers.simple.simple_auth_manager.SimpleAuthManager
+    AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS: "true"   # local uniquement
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+
+  volumes:
+    - ./ingestion/airflow/dags:/opt/airflow/dags
+    - ./logs:/opt/airflow/logs
+    - ./plugins:/opt/airflow/plugins
+    - ./config:/opt/airflow/config
+    - ./spark-data:/opt/spark-data
+
+  user: "${AIRFLOW_UID:-50000}:0"
+
+  depends_on:
+    postgres:
+      condition: service_healthy
+
+
+services:
+
+  # 1. POSTGRESQL - AIRFLOW METADATA DATABASE
+  postgres:
+    image: postgres:16
+    container_name: nyc-taxi-postgres
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./ingestion/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "airflow", "-d", "airflow"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: always
+
+  # 2. AIRFLOW INIT
+  airflow-init:
+    <<: *airflow-common
+    container_name: nyc-taxi-airflow-init
+    user: "0:0"
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        mkdir -p /opt/airflow/logs /opt/airflow/dags /opt/airflow/plugins /opt/airflow/config /opt/spark-data
+        chown -R "${AIRFLOW_UID:-50000}:0" /opt/airflow/logs /opt/airflow/plugins /opt/airflow/config /opt/spark-data
+        /entrypoint airflow db migrate
+        echo "Airflow initialization completed."
+    restart: "no"
+
+  # 3. AIRFLOW API SERVER
+  airflow-api-server:
+    <<: *airflow-common
+    container_name: nyc-taxi-airflow-api
+    command: api-server
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/api/v2/monitor/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: always
+    depends_on:
+      postgres:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+
+  # 4. AIRFLOW SCHEDULER
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: nyc-taxi-airflow-scheduler
+    command: scheduler
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8974/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: always
+    depends_on:
+      postgres:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+
+  # 5. AIRFLOW DAG PROCESSOR
+  airflow-dag-processor:
+    <<: *airflow-common
+    container_name: nyc-taxi-airflow-dag-processor
+    command: dag-processor
+    restart: always
+    depends_on:
+      postgres:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+
+  # 6. AIRFLOW TRIGGERER
+  airflow-triggerer:
+    <<: *airflow-common
+    container_name: nyc-taxi-airflow-triggerer
+    command: triggerer
+    restart: always
+    depends_on:
+      postgres:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+
+
+volumes:
+  postgres_data:
